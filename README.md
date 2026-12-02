@@ -1,18 +1,24 @@
 # AndroidFace
 
-Android 前置相机实时检测和本地身份提示。SCRFD-500M-KPS 提供人脸框、五点和检测置信分数；安装合适的识别工件和参数后，EdgeFace-XXS 提供开放集身份提示。相机帧、对齐裁片和查询向量不写入文件。识别不是身份认证或活体检测。
+面向个人非商用的 Android 前置相机应用。SCRFD-500M-KPS 实时检测人脸并标出五点；打包 EdgeFace-XXS 模型和参数后，可以在本地注册、识别名册中的人，并将不匹配的人标为未知。相机帧、对齐裁片和查询向量不写入文件。识别结果仅供提示，不用于身份认证或活体检测。
 
 ## 构建与运行
 
-使用 JDK 21、Android SDK API 37 和 Build Tools 36.0.0。用 Android Studio 打开项目，或在项目目录运行 `gradlew.bat :app:assembleDebug`。调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`，包含 arm64-v8a、armeabi-v7a、x86_64 和 x86。最低 API 为 24，启动后授予相机权限。
+使用 JDK 21、Android SDK API 37 和 Build Tools 36.0.0；应用最低支持 API 24。以下命令在项目根目录运行。
 
-运行 `gradlew.bat :app:assembleRelease` 构建仅包含 arm64-v8a 的 Release APK，默认输出未签名文件 `app/build/outputs/apk/release/app-release-unsigned.apk`，安装前需签名。
+- **个人自用 Release（ARM64 手机）：** 先按[工件和本机评估](#工件和本机评估)准备本地模型，再运行 `.\gradlew.bat :app:assembleRelease`。默认打包本地 EdgeFace 模型和未标定的评估参数，仅包含 `arm64-v8a`。Gradle 输出 `app/build/outputs/apk/release/app-release-unsigned.apk`，安装前需签名。含评估模型的 APK 不分发。
+- **Debug（开发或模拟器）：** 运行 `.\gradlew.bat :app:assembleDebug`，输出 `app/build/outputs/apk/debug/app-debug.apk`，包含 `arm64-v8a`、`armeabi-v7a`、`x86_64` 和 `x86`。本地工件存在时也会打包。
+- **仅检测 Release：** 运行 `.\gradlew.bat :app:assembleRelease -PincludeLocalEdgeFace=false`，不打包本地评估工件。
+
+如果已在本机签成 `app/build/outputs/apk/release/app-release.apk`，可运行 `adb install -r app/build/outputs/apk/release/app-release.apk` 安装。覆盖安装须沿用原签名；不同签名的 Debug 和 Release 不能互相覆盖，卸载旧版会清除本地名册和设置。首次启动后授予相机权限。
 
 取消系统权限弹窗后可以再次请求。应用在权限请求前后比较系统的权限说明状态，确认从可再次请求变为不再弹窗时，记住系统设置入口。权限未开启时可直接前往设置。[AndroidX Activity Result 源码](https://github.com/androidx/androidx/blob/androidx-main/activity/activity/src/main/java/androidx/activity/result/contract/ActivityResultContracts.kt) · [Android 权限控制器源码](https://android.googlesource.com/platform/packages/modules/Permission/+/refs/heads/main/PermissionController/src/com/android/permissioncontroller/permission/ui/GrantPermissionsActivity.java)
 
 设置内可选择前摄分析分辨率偏好、模型输入、CPU/XNNPACK、自动或手动 1–4 线程，并调整检测分数和 NMS 阈值。相机尺寸以设备实际协商为准。初始配置使用 960×720 采集偏好、640×640 模型输入、0.50 分数阈值、0.40 NMS 阈值。它们是预置起点，可按设备和场景调整。
 
 ## 本地身份名册
+
+识别工件已随包带入时，在「名册」里注册并保存身份，再打开「本次前台会话开启识别」。若显示「未安装符合此构建要求的识别工件或参数」，当前 APK 仍可检测人脸，但不能注册或识别身份；检查本地工件后重新构建并签名，重装同一个 APK 不会补齐工件。
 
 - 在「名册」里由本人阅读用途、明确同意、开始单脸采集。多帧一致后仍需确认保存。注册允许重名，名册用稳定 ID 区分。明确选择已有身份才能更新或重录；疑似跨身份重复会阻止保存，并提示核对和重采，不会自动合并。
 - 开关只作用于本次前台会话。未知、质量不足、待确认、服务或名册不可用分开显示。多人交叉或轨迹歧义时清除显示，需要重新确认。关闭、停流、超时和后台切换作废未提交的采集。
@@ -25,12 +31,14 @@ Android 前置相机实时检测和本地身份提示。SCRFD-500M-KPS 提供人
 ```powershell
 uv run --script tools/export_edgeface.py --source <推理源码目录> --weights <权重路径> --assets local-edgeface/debug --evidence <私有证据目录>
 Copy-Item tools/edgeface-evaluation.properties local-edgeface/debug/edgeface.properties
-.\gradlew.bat :app:assembleDebug :app:lintDebug
+.\gradlew.bat :app:assembleRelease
 ```
 
 `tools/edgeface-evaluation.properties` 仅供本机验证，其中的阈值、名册容量和时序不代表发布参数。可在同环境下分别设置 `schedule=serial/deferred` 对比归还 I420 前后处理，设置 `sourcePixels=direct/cached` 对比同帧直接采样和复用 SCRFD 的 RGB；两档的裁片都在归还原始帧前生成，延后任务只持有定长自有张量。识别使用独立的 CPU 单线程 ORT 会话。诊断页记录最近一次识别的对齐、推理耗时与轨迹首次确认 P50/P95；不会记录身份、模板和裁片。
 
-发布构建默认不包含识别资产。只有取得适用的 EdgeFace-XXS 权重授权并标定后，才传 `-PlicensedEdgeFaceAssets=<已审查目录>`；该目录应仅有 `edgeface_xxs.onnx`、`edgeface_xxs.sha256` 和 `status=calibrated` 且引用 `evaluationReport` 的 `edgeface.properties`。发现缺失、损坏或不兼容工件时，保留 SCRFD 检测，不启用身份匹配。公开的 EdgeFace 权重与代码许可独立，SCRFD 权重许可也须单独核清。
+`local-edgeface/debug/` 是 Debug 和默认个人 Release 共用的本地工件目录，虽名为 `debug`，但也供 Release 打包。目录被 Git 忽略，新检出后需先生成 `edgeface_xxs.onnx`、`edgeface_xxs.sha256` 和 `edgeface.properties` 这三个文件才能使用识别。工件缺失、损坏或不兼容时，应用保留 SCRFD 检测，不启用身份匹配。
+
+若取得适用授权并完成标定，可用 `-PlicensedEdgeFaceAssets=<已审查目录>` 为 Release 替换本地评估工件。该目录应仅有上述三个文件，且 `edgeface.properties` 须设置 `status=calibrated` 并引用 `evaluationReport`。公开的 EdgeFace 权重与代码许可独立，SCRFD 权重许可也须单独核清。
 
 ### 事件评估
 

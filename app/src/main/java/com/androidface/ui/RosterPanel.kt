@@ -40,7 +40,7 @@ internal fun RosterPanel(controller: RecognitionController, onCapture: () -> Uni
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("本地身份名册", style = MaterialTheme.typography.headlineSmall)
         Text("模板在本机加密保存，不保留照片或裁片。识别仅作应用内提示，不验证活体，不用于身份认证。")
-        if (controller.evaluation) Text("评估构建 · 阈值未标定，不可用于发布", color = MaterialTheme.colorScheme.error)
+        if (controller.evaluation) Text("个人评估 · 阈值未标定，请勿分发", color = MaterialTheme.colorScheme.error)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("本次前台会话开启识别", Modifier.weight(1f))
             Switch(controller.enabled, onCheckedChange = controller::toggleIdentification, enabled = controller.canIdentify)

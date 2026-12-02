@@ -1,7 +1,7 @@
 package com.androidface.recognition
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
+import com.androidface.BuildConfig
 import java.security.MessageDigest
 import java.util.Properties
 
@@ -54,10 +54,11 @@ internal class RecognitionProfile private constructor(val modelHash: String, pro
             val properties = Properties().apply {
                 context.assets.open("edgeface.properties").use(::load)
             }
-            val evaluationAllowed = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-            require(properties.getProperty("status") == "calibrated" ||
-                (properties.getProperty("status") == "evaluation" && evaluationAllowed))
-            if (!evaluationAllowed) require(properties.getProperty("evaluationReport")?.isNotBlank() == true)
+            when (properties.getProperty("status")) {
+                "evaluation" -> require(BuildConfig.ALLOW_EDGEFACE_EVALUATION)
+                "calibrated" -> require(properties.getProperty("evaluationReport")?.isNotBlank() == true)
+                else -> error("Invalid recognition profile status")
+            }
             val hash = context.assets.open("edgeface_xxs.sha256").bufferedReader().use { it.readText().trim() }
             require(hash.matches(Regex("[0-9a-f]{64}")))
             context.assets.open(ONNX_ASSET).close()
