@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.AndroidFace" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101417</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <string name="app_name">人脸检测</string>
+</resources>
