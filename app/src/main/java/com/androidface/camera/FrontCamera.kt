@@ -1,242 +1,539 @@
 package com.androidface.camera
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AppOpsManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.display.DisplayManager
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock.elapsedRealtimeNanos
 import android.util.Log
 import android.util.Size
-import android.view.View
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
+import android.view.Surface
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.LifecycleOwner
-import java.util.concurrent.ExecutorService
+import com.androidface.detection.CaptureAspect
+import com.androidface.detection.CaptureOutput
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
+import kotlinx.coroutines.CompletableDeferred
 
-@androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
-internal class FrontCamera(
-    context: Context,
-    private val owner: LifecycleOwner,
-    private val analyzer: ExecutorService,
-    private val listener: Listener
-) {
+internal data class PreviewSpec(val size: Size, val sensorRotation: Int, val aspects: List<CaptureAspect>)
+
+internal data class PreviewGeometry(
+    val session: Long,
+    val analysisInPreview: RectF,
+    val visibleCrop: RectF
+)
+
+internal fun frontRotation(sensor: Int, display: Int) = (sensor + display) % 360
+
+internal class FrontCamera(context: Context, private val analyzer: Executor, private val listener: Listener) {
     interface Listener {
-        fun onCameraSession(session: Long)
-        fun onImage(image: ImageProxy, session: Long, cameraId: String, timestampRealtime: Boolean)
+        fun onPreviewSpec(spec: PreviewSpec)
+        fun onCameraSession(geometry: PreviewGeometry?)
+        fun onImage(image: Image, session: Long, cameraId: String, timestampRealtime: Boolean, rotation: Int)
         fun onCapture(session: Long, sensorNs: Long, exposureNs: Long)
         fun onCameraStatus(streaming: Boolean, message: String)
+        fun onOutputRejected(requested: CaptureOutput, restored: CaptureOutput?)
     }
 
-    private data class ViewGeometry(val width: Int, val height: Int, val rotation: Int, val capture: Int)
+    private data class Profile(
+        val id: String,
+        val spec: PreviewSpec,
+        val activeArray: Rect,
+        val sizes: List<Size>,
+        val timestampRealtime: Boolean,
+        val disableRotateAndCrop: Boolean
+    ) {
+        fun candidates(output: CaptureOutput): List<Size> = sizes.filter { it.matches(output.aspect) }
+            .sortedWith(compareBy<Size> { it.width > 1920 || it.height > 1080 }
+                .thenBy { abs(it.width - output.width) }.thenBy { it.width })
 
+        fun geometry(session: Long, size: Size): PreviewGeometry {
+            val preview = centerCrop(activeArray, spec.size)
+            val analysis = centerCrop(activeArray, size)
+            val scaleX = spec.size.width / preview.width()
+            val scaleY = spec.size.height / preview.height()
+            val mapped = RectF(
+                (analysis.left - preview.left) * scaleX, (analysis.top - preview.top) * scaleY,
+                (analysis.right - preview.left) * scaleX, (analysis.bottom - preview.top) * scaleY
+            )
+            val visible = RectF(mapped).apply { intersect(0f, 0f, spec.size.width.toFloat(), spec.size.height.toFloat()) }
+            return PreviewGeometry(session, mapped, visible)
+        }
+    }
+
+    private class Stream(
+        val device: CameraDevice, val surface: Surface, var output: CaptureOutput, val size: Size,
+        val reader: ImageReader, val geometry: PreviewGeometry
+    ) {
+        var session: CameraCaptureSession? = null
+        var frameAt = 0L
+        var configuredAt = 0L
+        var analyzing = false
+        var retired = false
+    }
+
+    private val context = context.applicationContext
+    private val manager = context.getSystemService(CameraManager::class.java)
+    private val appOps = context.getSystemService(AppOpsManager::class.java)
     private val main = Handler(Looper.getMainLooper())
-    private val providerFuture = ProcessCameraProvider.getInstance(context)
-    private val displayManager = context.getSystemService(DisplayManager::class.java)
-    private var provider: ProcessCameraProvider? = null
-    private var view: PreviewView? = null
-    private var analysis: ImageAnalysis? = null
-    private var preview: Preview? = null
-    private var cameraState: androidx.lifecycle.LiveData<androidx.camera.core.CameraState>? = null
-    private var geometry: ViewGeometry? = null
-    private var hadStreamingPreview = false
+    private val thread = HandlerThread("AndroidFace-camera").apply { start() }
+    private val worker = Handler(thread.looper)
     private var running = false
-    private var capture = 960
-    private val bindLater = Runnable { bind() }
-    private val onLayout = View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-        if (r - l != or - ol || b - t != ob - ot) scheduleBind()
-    }
-    private val displays = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(displayId: Int) = Unit
-        override fun onDisplayRemoved(displayId: Int) = Unit
-        override fun onDisplayChanged(displayId: Int) {
-            if (view?.display?.displayId == displayId) scheduleBind()
-        }
-    }
+    private var disposed = false
+    private var opening = false
+    private var discardOpen = false
+    private var device: CameraDevice? = null
+    private var closing: CameraDevice? = null
+    private var nextOpenAt = 0L
+    private var profile: Profile? = null
+    private var surface: Surface? = null
+    private var active: Stream? = null
+    private val streams = mutableSetOf<Stream>()
+    private val detached = mutableMapOf<Surface, CompletableDeferred<Unit>>()
+    private var analysisInFlight = false
+    private var requested = CaptureOutput()
+    private var lastWorking: Pair<CaptureOutput, Size>? = null
+    private val failedSizes = mutableSetOf<Size>()
+    private var outputRejected = false
+    private var recoveryAttempted = false
+    private var status: Pair<Boolean, String>? = null
+    @Volatile private var activeSession = 0L
+    @Volatile var displayRotation = 0
 
-    init {
-        providerFuture.addListener({
-            try {
-                provider = providerFuture.get()
-                scheduleBind()
-            } catch (failure: Exception) {
-                Log.e(TAG, "CameraX initialization failed", failure)
-                listener.onCameraStatus(false, "相机初始化失败")
+    private val monitor = object : Runnable {
+        override fun run() {
+            if (!running) return
+            reconcile()
+            val stream = active
+            if (stream != null && stream.configuredAt != 0L &&
+                elapsedRealtimeNanos() - maxOf(stream.configuredAt, stream.frameAt) >= FRAME_TIMEOUT_NS
+            ) {
+                if (stream.frameAt == 0L && lastWorking?.second != stream.size) {
+                    Log.w(TAG, "No first frame for YUV ${stream.size}; trying another output")
+                    stream.session?.close()
+                    configurationFailed(stream)
+                } else if (!recoveryAttempted) {
+                    recoveryAttempted = true
+                    Log.w(TAG, "Recovering stalled capture session on camera ${stream.device.id}")
+                    configure(stream.device, stream.surface, checkNotNull(profile), stream.size)
+                } else report(false, "前置相机画面已中断")
             }
-        }, ContextCompat.getMainExecutor(context))
+            worker.postDelayed(this, CHECK_INTERVAL_MS)
+        }
     }
 
-    fun attach(previewView: PreviewView?) {
-        if (view === previewView) return
-        view?.removeOnLayoutChangeListener(onLayout)
-        view?.previewStreamState?.removeObservers(owner)
-        unbind()
-        view = previewView
-        previewView?.addOnLayoutChangeListener(onLayout)
-        previewView?.previewStreamState?.observe(owner) { state ->
-            if (running && geometry != null) {
-                publishPreviewState(state == PreviewView.StreamState.STREAMING)
+    fun start(output: CaptureOutput) {
+        worker.post {
+            if (disposed) return@post
+            if (!running || requested != output) resetAttempts()
+            requested = output
+            if (!running) {
+                running = true
+                status = null
+                worker.post(monitor)
             }
+            reconcile()
         }
-        scheduleBind()
     }
 
-    fun start(captureWidth: Int) {
-        capture = captureWidth
-        if (!running) {
-            running = true
-            displayManager.registerDisplayListener(displays, main)
+    fun attach(target: Surface) {
+        worker.post {
+            if (disposed) return@post
+            surface = target
+            reconcile()
         }
-        scheduleBind()
+    }
+
+    suspend fun detach(target: Surface) {
+        val released = CompletableDeferred<Unit>()
+        if (worker.post {
+                if (surface === target) {
+                    surface = null
+                    setActive(null)
+                    if (running) report(false, "正在等待前置相机画面")
+                }
+                detached[target] = released
+                streams.filter { it.surface === target }.forEach { it.session?.close() }
+                releaseDetached(target)
+            }) released.await()
     }
 
     fun stop() {
-        if (running) displayManager.unregisterDisplayListener(displays)
-        running = false
-        main.removeCallbacks(bindLater)
-        unbind()
+        worker.post { stopOnWorker("activity stopped") }
+    }
+
+    fun close() {
+        worker.post {
+            disposed = true
+            stopOnWorker("activity destroyed")
+            finishThread()
+        }
     }
 
     fun retry() {
-        unbind()
-        scheduleBind()
+        worker.post {
+            if (!running) return@post
+            resetAttempts()
+            nextOpenAt = 0L
+            val stream = active
+            if (stream?.session != null && status?.first != true) {
+                configure(stream.device, stream.surface, checkNotNull(profile), stream.size)
+            } else reconcile()
+        }
     }
 
-    private fun scheduleBind() {
-        main.removeCallbacks(bindLater)
-        if (running) main.postDelayed(bindLater, 80)
+    private fun resetAttempts() {
+        failedSizes.clear()
+        outputRejected = false
+        recoveryAttempted = false
     }
 
-    private fun bind() {
-        val cameraProvider = provider ?: return
-        val target = view ?: return
-        val rotation = target.display?.rotation ?: return
-        val viewport = target.getViewPort(rotation) ?: return
-        val next = ViewGeometry(target.width, target.height, rotation, capture)
-        if (!running || geometry == next) return
-        Log.d(TAG, "Binding front camera at ${next.width}×${next.height}, rotation ${next.rotation}")
-        unbind()
-        val selector = CameraSelector.DEFAULT_FRONT_CAMERA
+    private fun reconcile() {
+        if (!running) return
+        if (cameraAccessBlocked()) {
+            closeDevice("camera access blocked")
+            report(false, "系统已限制相机访问，解除后将自动重连")
+            return
+        }
+        val info = profile ?: loadProfile()?.also {
+            profile = it
+            main.post { listener.onPreviewSpec(it.spec) }
+        } ?: return
+        val target = surface?.takeIf { it.isValid } ?: return
+        val current = active
+        if (current != null && (current.session == null ||
+                (current.surface === target && current.output == requested))) return
+        if (outputRejected) return
+        val choices = info.candidates(requested)
+        val preferred = lastWorking?.takeIf { it.first == requested }?.second
+        val size = preferred?.takeIf { it in choices && it !in failedSizes }
+            ?: choices.firstOrNull { it !in failedSizes }
+        if (size == null) {
+            val rejected = requested
+            val restore = lastWorking?.first?.takeUnless { it == rejected }
+            outputRejected = true
+            if (restore != null) {
+                requested = restore
+                resetAttempts()
+            }
+            main.post { listener.onOutputRejected(rejected, restore) }
+            if (restore != null) reconcile() else if (current == null || current.frameAt == 0L) {
+                report(false, "无法配置 ${rejected.aspect.label} 前摄分析输出")
+            }
+            return
+        }
+        val camera = device
+        if (camera == null) {
+            if (!opening && closing == null && elapsedRealtimeNanos() >= nextOpenAt) open(info.id)
+            return
+        }
+        if (current != null && current.surface === target && current.size == size) {
+            lastWorking = requested to size
+            current.output = requested
+            return
+        }
+        configure(camera, target, info, size)
+    }
+
+    private fun loadProfile(): Profile? = try {
+        val id = manager.cameraIdList.firstOrNull { candidate ->
+            manager.getCameraCharacteristics(candidate).get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_FRONT
+        } ?: error("No front camera")
+        val chars = manager.getCameraCharacteristics(id)
+        val map = checkNotNull(chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+        val sensor = checkNotNull(chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE))
+        val previewSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+        val preview = previewSizes.minWithOrNull(
+            compareBy<Size> { it.width > 1280 || it.height > 720 }
+                .thenBy { abs(it.width.toDouble() / it.height - sensor.width().toDouble() / sensor.height()) }
+                .thenBy { abs(it.width - 640) }
+        ) ?: error("No preview sizes")
+        val sizes = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty().filter {
+            it.width in 1..8192 && it.height in 1..8192
+        }
+        val spec = PreviewSpec(preview, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+            CaptureAspect.entries.filter { aspect -> sizes.any { it.matches(aspect) } })
+        Log.i(TAG, "Front camera $id: preview=$preview; YUV=${sizes.joinToString()}")
+        Profile(id, spec, sensor, sizes, chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
+            Build.VERSION.SDK_INT >= 31 && CaptureRequest.SCALER_ROTATE_AND_CROP in chars.availableCaptureRequestKeys)
+    } catch (failure: Exception) {
+        if (status?.second != "无法读取前置相机输出") Log.w(TAG, "Cannot read front camera capabilities", failure)
+        report(false, "无法读取前置相机输出")
+        null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun open(id: String) {
+        opening = true
+        discardOpen = false
+        report(false, "正在打开前置相机")
         try {
-            if (!cameraProvider.hasCamera(selector)) {
-                listener.onCameraStatus(false, "设备没有可用的前置相机")
-                return
-            }
-            val session = elapsedRealtimeNanos()
-            listener.onCameraSession(session)
-            val previewBuilder = Preview.Builder().setTargetRotation(rotation)
-            Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        cameraSession: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult
-                    ) {
-                        val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                        listener.onCapture(session, time, result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0)
-                    }
+            manager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    opening = false
+                    device = camera
+                    Log.i(TAG, "CameraDevice opened id=${camera.id}")
+                    if (discardOpen || !running || cameraAccessBlocked()) closeDevice("open no longer needed")
+                    else reconcile()
                 }
-            )
-            val visible = previewBuilder.build().also {
-                it.setSurfaceProvider(target.surfaceProvider)
-                preview = it
-            }
-            val analysisCase = ImageAnalysis.Builder()
-                .setTargetRotation(rotation)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setResolutionSelector(resolution(next.capture))
-                .build().also { analysis = it }
-            val group = UseCaseGroup.Builder().setViewPort(viewport)
-                .addUseCase(visible).addUseCase(analysisCase).build()
-            val camera = cameraProvider.bindToLifecycle(owner, selector, group)
-            val cameraInfo = Camera2CameraInfo.from(camera.cameraInfo)
-            val timestampRealtime = cameraInfo.getCameraCharacteristic(
-                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE
-            ) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-            val cameraId = cameraInfo.cameraId
-            analysisCase.setAnalyzer(analyzer) { image ->
-                listener.onImage(image, session, cameraId, timestampRealtime)
-            }
-            geometry = next
-            cameraState = camera.cameraInfo.cameraState.also {
-                it.observe(owner) { state ->
-                    if (state.error != null) {
-                        listener.onCameraStatus(false, "前置相机暂不可用（错误 ${state.error?.code}）")
-                    }
+
+                override fun onDisconnected(camera: CameraDevice) = lost(camera, "camera disconnected")
+
+                override fun onError(camera: CameraDevice, error: Int) = lost(camera, "device error $error")
+
+                override fun onClosed(camera: CameraDevice) {
+                    Log.i(TAG, "CameraDevice closed id=${camera.id}")
+                    if (closing === camera) closing = null
+                    streams.filter { it.device === camera }.forEach(::retire)
+                    finishThread()
+                    reconcile()
                 }
-            }
-            publishPreviewState(target.previewStreamState.value == PreviewView.StreamState.STREAMING)
+            }, worker)
         } catch (failure: Exception) {
-            Log.e(TAG, "Could not bind front camera", failure)
-            unbind()
-            listener.onCameraStatus(false, "无法打开前置相机")
+            opening = false
+            nextOpenAt = elapsedRealtimeNanos() + OPEN_RETRY_NS
+            Log.w(TAG, "CameraDevice open failed", failure)
+            report(false, "无法打开前置相机")
         }
     }
 
-    private fun publishPreviewState(streaming: Boolean) {
-        if (streaming) hadStreamingPreview = true
-        val message = when {
-            streaming -> ""
-            hadStreamingPreview -> "前置相机画面已中断"
-            else -> "正在等待前置相机画面"
-        }
-        listener.onCameraStatus(streaming, message)
+    private fun lost(camera: CameraDevice, reason: String) {
+        if (closing === camera) return
+        opening = false
+        device = camera
+        nextOpenAt = elapsedRealtimeNanos() + OPEN_RETRY_NS
+        closeDevice(reason)
+        if (running) report(false, "前置相机暂不可用，正在等待恢复")
     }
 
-    private fun resolution(preferredWidth: Int): ResolutionSelector {
-        val preferredHeight = preferredWidth * 3 / 4
-        return ResolutionSelector.Builder()
-            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-            .setResolutionFilter { supported, _ ->
-                supported.sortedWith(
-                    compareBy<Size> {
-                        val width = maxOf(it.width, it.height)
-                        val height = minOf(it.width, it.height)
-                        when {
-                            width == preferredWidth && height == preferredHeight -> 0
-                            width <= 1280 && height <= 960 && abs(width * 3 - height * 4) <= 4 -> 1
-                            width <= 1280 && height <= 960 -> 2
-                            else -> 3
-                        }
-                    }.thenBy {
-                        abs(maxOf(it.width, it.height) - preferredWidth) +
-                            abs(minOf(it.width, it.height) - preferredHeight)
+    @Suppress("DEPRECATION")
+    private fun configure(camera: CameraDevice, target: Surface, info: Profile, size: Size) {
+        val reader = try {
+            ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+        } catch (failure: RuntimeException) {
+            Log.w(TAG, "Could not allocate YUV $size", failure)
+            failedSizes.add(size)
+            reconcile()
+            return
+        }
+        val stream = Stream(camera, target, requested, size, reader, info.geometry(elapsedRealtimeNanos(), size))
+        streams.add(stream)
+        val previous = active
+        setActive(stream)
+        report(false, "正在配置 ${requested.aspect.label} 前摄分析输出")
+        reader.setOnImageAvailableListener({ readFrame(stream, info) }, worker)
+        Log.i(TAG, "Configuring session ${stream.geometry.session} on camera ${camera.id}: YUV=$size")
+        try {
+            camera.createCaptureSession(listOf(target, reader.surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    stream.session = session
+                    if (active !== stream || device !== camera || target !== surface) {
+                        session.close()
+                        return
                     }
-                )
-            }.build()
+                    if (stream.output != requested) {
+                        reconcile()
+                        if (active !== stream) return
+                    }
+                    try {
+                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(target)
+                            addTarget(reader.surface)
+                            if (info.disableRotateAndCrop && Build.VERSION.SDK_INT >= 31) {
+                                set(CaptureRequest.SCALER_ROTATE_AND_CROP, CaptureRequest.SCALER_ROTATE_AND_CROP_NONE)
+                            }
+                        }.build()
+                        session.setRepeatingRequest(request, object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult
+                            ) {
+                                if (active !== stream) return
+                                val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                                listener.onCapture(stream.geometry.session, timestamp,
+                                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
+                            }
+                        }, worker)
+                        stream.configuredAt = elapsedRealtimeNanos()
+                    } catch (failure: Exception) {
+                        Log.w(TAG, "Repeating request failed for YUV $size", failure)
+                        session.close()
+                        configurationFailed(stream)
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    Log.w(TAG, "Unsupported preview + YUV $size combination on camera ${camera.id}")
+                    retire(stream)
+                    configurationFailed(stream)
+                }
+
+                override fun onClosed(session: CameraCaptureSession) {
+                    retire(stream)
+                    if (active === stream) configurationFailed(stream)
+                }
+            }, worker)
+        } catch (failure: Exception) {
+            Log.w(TAG, "Could not configure YUV $size", failure)
+            previous?.session?.close()
+            retire(stream)
+            configurationFailed(stream)
+        }
     }
 
-    private fun unbind() {
-        if (geometry != null || preview != null || analysis != null) listener.onCameraSession(0L)
-        geometry = null
-        hadStreamingPreview = false
-        cameraState?.removeObservers(owner)
-        cameraState = null
-        analysis?.clearAnalyzer()
-        val previous = listOfNotNull(preview, analysis)
-        if (previous.isNotEmpty()) provider?.unbind(*previous.toTypedArray())
-        analysis = null
-        preview = null
+    private fun configurationFailed(stream: Stream) {
+        if (active !== stream) return
+        setActive(null)
+        if (stream.output == requested) failedSizes.add(stream.size)
+        reconcile()
+    }
+
+    private fun readFrame(stream: Stream, info: Profile) {
+        if (stream.retired) return
+        val image = stream.reader.acquireLatestImage() ?: return
+        if (active !== stream) {
+            image.close()
+            return
+        }
+        if (image.width != stream.size.width || image.height != stream.size.height) {
+            Log.w(TAG, "Requested YUV ${stream.size}, received ${image.width}x${image.height}")
+            image.close()
+            stream.session?.close()
+            configurationFailed(stream)
+            return
+        }
+        if (stream.frameAt == 0L) {
+            Log.i(TAG, "First frame session ${stream.geometry.session}: ${image.width}x${image.height}")
+            lastWorking = stream.output to stream.size
+        }
+        stream.frameAt = elapsedRealtimeNanos()
+        recoveryAttempted = false
+        report(true, "")
+        if (analysisInFlight) {
+            image.close()
+            return
+        }
+        val session = stream.geometry.session
+        val rotation = frontRotation(info.spec.sensorRotation, displayRotation)
+        analysisInFlight = true
+        stream.analyzing = true
+        try {
+            analyzer.execute {
+                try {
+                    if (activeSession == session) listener.onImage(image, session, info.id, info.timestampRealtime, rotation)
+                    else image.close()
+                } finally {
+                    worker.post {
+                        stream.analyzing = false
+                        analysisInFlight = false
+                        releaseReader(stream)
+                    }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            image.close()
+            stream.analyzing = false
+            analysisInFlight = false
+        }
+    }
+
+    private fun setActive(stream: Stream?) {
+        if (active === stream) return
+        active = stream
+        activeSession = stream?.geometry?.session ?: 0L
+        main.post { listener.onCameraSession(stream?.geometry) }
+    }
+
+    private fun retire(stream: Stream) {
+        if (stream.retired) return
+        stream.retired = true
+        stream.reader.setOnImageAvailableListener(null, null)
+        releaseDetached(stream.surface)
+        releaseReader(stream)
+    }
+
+    private fun releaseDetached(target: Surface) {
+        if (streams.none { it.surface === target && !it.retired }) detached.remove(target)?.complete(Unit)
+    }
+
+    private fun releaseReader(stream: Stream) {
+        if (stream.retired && !stream.analyzing && streams.remove(stream)) {
+            stream.reader.close()
+            finishThread()
+        }
+    }
+
+    private fun stopOnWorker(reason: String) {
+        running = false
+        worker.removeCallbacks(monitor)
+        closeDevice(reason)
+    }
+
+    private fun closeDevice(reason: String) {
+        discardOpen = true
+        setActive(null)
+        val camera = device ?: return
+        device = null
+        closing = camera
+        Log.i(TAG, "Closing CameraDevice id=${camera.id} ($reason)")
+        camera.close()
+    }
+
+    private fun finishThread() {
+        if (disposed && !opening && device == null && closing == null && streams.isEmpty()) thread.quitSafely()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun cameraAccessBlocked(): Boolean {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return true
+        }
+        val mode = appOps?.checkOpNoThrow(AppOpsManager.OPSTR_CAMERA, Process.myUid(), context.packageName)
+        return mode == AppOpsManager.MODE_IGNORED || mode == AppOpsManager.MODE_ERRORED
+    }
+
+    private fun report(streaming: Boolean, message: String) {
+        val next = streaming to message
+        if (status == next) return
+        status = next
+        main.post { listener.onCameraStatus(streaming, message) }
     }
 
     private companion object {
         const val TAG = "AndroidFaceCamera"
+        const val CHECK_INTERVAL_MS = 500L
+        const val FRAME_TIMEOUT_NS = 4_000_000_000L
+        const val OPEN_RETRY_NS = 2_000_000_000L
+
+        fun Size.matches(aspect: CaptureAspect): Boolean = width * aspect.height == height * aspect.width
+
+        fun centerCrop(sensor: Rect, size: Size): RectF {
+            val scale = minOf(sensor.width().toFloat() / size.width, sensor.height().toFloat() / size.height)
+            val halfWidth = size.width * scale / 2
+            val halfHeight = size.height * scale / 2
+            return RectF(sensor.exactCenterX() - halfWidth, sensor.exactCenterY() - halfHeight,
+                sensor.exactCenterX() + halfWidth, sensor.exactCenterY() + halfHeight)
+        }
     }
 }

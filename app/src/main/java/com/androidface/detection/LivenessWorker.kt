@@ -1,0 +1,113 @@
+package com.androidface.detection
+
+import android.content.Context
+import android.os.Handler
+import android.os.SystemClock.elapsedRealtimeNanos
+import android.util.Log
+import com.androidface.ipc.FrameHeader
+import com.androidface.ipc.LivenessPacket
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class LivenessWorker(private val context: Context, private val worker: Handler) {
+    class Work(val frame: FrameHeader, val indices: IntArray, val valid: BooleanArray)
+
+    // The detection thread hands over these buffers before releasing the source frame.
+    private val occupied = AtomicBoolean(false)
+    private val inputs = Array(FACES_PER_SAMPLE) { FloatArray(3 * LIVENESS_PIXELS) }
+    @Volatile private var retryAfterNs = 0L
+    private var lastGeneration = -1L
+    private var lastSession = -1L
+    private var nextFace = 0
+    private var model: MiniFasModel? = null
+
+    fun prepare(frame: FrameHeader, pixels: ByteBuffer, faces: FloatArray, rgb: IntArray): Work? {
+        val count = faces.size / FACE_FIELDS
+        if (count !in 1..32 || elapsedRealtimeNanos() < retryAfterNs || !occupied.compareAndSet(false, true)) {
+            return null
+        }
+        try {
+            if (lastGeneration != frame.generation || lastSession != frame.cameraSessionId) {
+                lastGeneration = frame.generation
+                lastSession = frame.cameraSessionId
+                nextFace = 0
+            }
+            val indices = IntArray(minOf(count, FACES_PER_SAMPLE)) { (nextFace + it) % count }
+            nextFace = (nextFace + indices.size) % count
+            val input = LivenessInput(frame, pixels, rgb)
+            val valid = BooleanArray(indices.size) { slot ->
+                input.write(faces, indices[slot] * FACE_FIELDS, inputs[slot])
+            }
+            return Work(frame, indices, valid)
+        } catch (failure: Exception) {
+            discard()
+            Log.w(TAG, "MiniFASNetV2 crop failed", failure)
+            return null
+        }
+    }
+
+    fun submit(work: Work, connected: () -> Boolean, publish: (LivenessPacket) -> Unit) {
+        if (!worker.post {
+            try {
+                if (!connected() || elapsedRealtimeNanos() - work.frame.analyzerEntryNs >= LIVENESS_MAX_AGE_NS) {
+                    return@post
+                }
+                val result = traced("AndroidFace MiniFASNetV2") { run(work) }
+                if (connected()) publish(result)
+            } finally {
+                discard()
+            }
+        }) discard()
+    }
+
+    fun discard() {
+        inputs.forEach { it.fill(0f) }
+        occupied.set(false)
+    }
+
+    fun close() {
+        worker.post { closeModel() }
+    }
+
+    private fun run(work: Work): LivenessPacket {
+        val result = LivenessPacket().apply {
+            generation = work.frame.generation
+            cameraSessionId = work.frame.cameraSessionId
+            frameId = work.frame.frameId
+            faceIndices = work.indices
+            risks = FloatArray(work.indices.size) { Float.NaN }
+        }
+        if (work.valid.none { it }) return result
+        try {
+            val session = model ?: MiniFasModel(context).also { model = it }
+            for (index in work.indices.indices) {
+                if (work.valid[index]) result.risks[index] = session.attackRisk(inputs[index])
+            }
+        } catch (failure: Exception) {
+            fail(result, failure)
+        } catch (failure: LinkageError) {
+            fail(result, failure)
+        }
+        return result
+    }
+
+    private fun fail(result: LivenessPacket, failure: Throwable) {
+        result.failed = true
+        result.risks.fill(Float.NaN)
+        retryAfterNs = elapsedRealtimeNanos() + 2_000_000_000L
+        Log.w(TAG, "MiniFASNetV2 inference unavailable", failure)
+        closeModel()
+    }
+
+    private fun closeModel() {
+        runCatching { model?.close() }.onFailure { Log.w(TAG, "MiniFASNetV2 close failed", it) }
+        model = null
+    }
+
+    private companion object {
+        const val FACES_PER_SAMPLE = 3
+        const val TAG = "AndroidFaceLiveness"
+    }
+}
+
+internal const val LIVENESS_MAX_AGE_NS = 900_000_000L

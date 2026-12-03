@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        model = DetectionScreenModel(this, this)
+        model = DetectionScreenModel(this)
         permissionSettings = permissionPreferences.getBoolean("settings_required", false)
         hadRationaleAtRequest = savedInstanceState?.getBoolean("had_rationale_at_request") ?: false
         cameraGranted = hasCameraPermission()

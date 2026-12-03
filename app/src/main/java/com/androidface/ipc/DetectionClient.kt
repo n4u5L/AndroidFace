@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.media.Image
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -12,8 +13,6 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock.elapsedRealtimeNanos
 import android.util.Log
-import androidx.camera.core.ExperimentalGetImage
-import androidx.camera.core.ImageProxy
 import com.androidface.detection.DetectionConfig
 import com.androidface.detection.DetectionService
 import com.androidface.detection.DetectionStatus
@@ -37,6 +36,7 @@ internal class DetectionClient(
         fun onSubmitted(frame: FrameHeader)
         fun onResult(frame: FrameHeader, packet: DetectionPacket, config: DetectionConfig, callbackNs: Long)
         fun onRecognition(result: RecognitionPacket, callbackNs: Long)
+        fun onLiveness(result: LivenessPacket)
         fun onDrop(reason: Drop)
     }
 
@@ -117,6 +117,14 @@ internal class DetectionClient(
                     } finally {
                         result.embeddings?.fill(0f)
                     }
+                }
+            }
+        }
+
+        override fun onLiveness(result: LivenessPacket) {
+            onAnalysis {
+                main.post {
+                    if (visibleGeneration == result.generation) listener.onLiveness(result)
                 }
             }
         }
@@ -206,12 +214,12 @@ internal class DetectionClient(
         writer.shutdown()
     }
 
-    @androidx.annotation.OptIn(markerClass = [ExperimentalGetImage::class])
     fun offer(
-        image: ImageProxy,
+        image: Image,
         session: Long,
         cameraId: String,
         timestampRealtime: Boolean,
+        rotation: Int,
         config: DetectionConfig,
         recognition: RecognitionRequest
     ) {
@@ -237,7 +245,7 @@ internal class DetectionClient(
                 generation = this@DetectionClient.generation
                 cameraSessionId = session
                 frameId = ++nextFrame
-                cameraTimestampNs = image.imageInfo.timestamp
+                cameraTimestampNs = image.timestamp
                 cameraTimestampRealtime = timestampRealtime
                 analyzerEntryNs = entry
                 width = image.width
@@ -247,8 +255,8 @@ internal class DetectionClient(
                 cropTop = crop.top
                 cropRight = crop.right
                 cropBottom = crop.bottom
-                rotation = image.imageInfo.rotationDegrees
-                dataSpace = if (Build.VERSION.SDK_INT >= 33) image.image?.dataSpace ?: 0 else 0
+                this.rotation = rotation
+                dataSpace = if (Build.VERSION.SDK_INT >= 33) image.dataSpace else 0
                 inputHeight = config.shape.height
                 inputWidth = config.shape.width
                 threads = config.threads
@@ -259,7 +267,6 @@ internal class DetectionClient(
                 recognitionMode = recognition.mode
                 recognitionEpoch = recognition.epoch
                 this.cameraId = cameraId
-                sensorToBuffer = FloatArray(9).also(image.imageInfo.sensorToBufferTransformMatrix::getValues)
             }
             val size = i420Size(image.width, image.height)
             val target = buffer(size)

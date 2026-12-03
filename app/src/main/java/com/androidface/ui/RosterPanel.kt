@@ -36,7 +36,13 @@ internal fun RosterPanel(controller: RecognitionController, onCapture: () -> Uni
     var removal by remember { mutableStateOf<Removal?>(null) }
     var eraseUnreadable by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf<String?>(null) }
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+    val rosterScroll = rememberScrollState()
+    val pending = choice
+    if (pending != null) {
+        EnrollmentForm(controller, pending, onCancel = { choice = null }, onCapture = onCapture)
+        return
+    }
+    Column(Modifier.fillMaxWidth().verticalScroll(rosterScroll).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("本地身份名册", style = MaterialTheme.typography.headlineSmall)
         Text("模板在本机加密保存，不保留照片或裁片。识别仅作应用内提示，不验证活体，不用于身份认证。")
@@ -90,32 +96,6 @@ internal fun RosterPanel(controller: RecognitionController, onCapture: () -> Uni
             }
         }
     }
-    choice?.let { pending ->
-        var name by remember(pending) { mutableStateOf(pending.identity?.name.orEmpty()) }
-        var consent by remember(pending) { mutableStateOf(false) }
-        AlertDialog(onDismissRequest = { choice = null },
-            title = { Text(if (pending.identity == null) "本人同意与注册" else "本人同意并更新所选身份") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(name, { if (it.length <= 40) name = it }, label = { Text("显示姓名（允许重名）") },
-                        singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Text("仅在这台设备上使用人脸模板提示身份。可在名册中删除模板或撤回同意。取消或未确认保存不会建立模板。")
-                    if (pending.identity != null) Text("确认保存会替换所选身份的全部旧模板。")
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(consent, onCheckedChange = { consent = it })
-                        Text("我本人同意为此用途采集人脸并保存模板")
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    if (controller.startEnrollment(name, pending.identity?.id, consent)) {
-                        choice = null
-                        onCapture()
-                    }
-                }, enabled = consent && name.isNotBlank() && controller.canEnroll) { Text("开始采集") }
-            }, dismissButton = { TextButton(onClick = { choice = null }) { Text("取消") } })
-    }
     removal?.let { item ->
         AlertDialog(onDismissRequest = { removal = null },
             title = { Text(if (item.withdraw) "撤回同意" else "确认删除模板") },
@@ -137,6 +117,39 @@ internal fun RosterPanel(controller: RecognitionController, onCapture: () -> Uni
                 eraseUnreadable = false
             }) { Text("确认移除") } },
             dismissButton = { TextButton(onClick = { eraseUnreadable = false }) { Text("取消") } })
+    }
+}
+
+@Composable
+private fun EnrollmentForm(
+    controller: RecognitionController,
+    choice: EnrollmentChoice,
+    onCancel: () -> Unit,
+    onCapture: () -> Unit
+) {
+    var name by remember(choice) { mutableStateOf(choice.identity?.name.orEmpty()) }
+    var consent by remember(choice) { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(if (choice.identity == null) "本人同意与注册" else "本人同意并更新所选身份",
+            style = MaterialTheme.typography.headlineSmall)
+        OutlinedTextField(name, { if (it.length <= 40) name = it }, label = { Text("显示姓名（允许重名）") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text("仅在这台设备上使用人脸模板提示身份。可在名册中删除模板或撤回同意。取消或未确认保存不会建立模板。")
+        if (choice.identity != null) Text("确认保存会替换所选身份的全部旧模板。")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(consent, onCheckedChange = { consent = it })
+            Text("我本人同意为此用途采集人脸并保存模板")
+        }
+        if (controller.notice.isNotEmpty()) Text(controller.notice, color = MaterialTheme.colorScheme.primary)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onCancel) { Text("取消") }
+            Button(onClick = {
+                if (controller.startEnrollment(name, choice.identity?.id, consent)) onCapture()
+            }, enabled = consent && name.isNotBlank() && controller.canEnroll) { Text("开始采集") }
+        }
     }
 }
 

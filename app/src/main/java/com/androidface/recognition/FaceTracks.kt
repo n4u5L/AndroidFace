@@ -3,7 +3,10 @@ package com.androidface.recognition
 import com.androidface.detection.FACE_FIELDS
 import kotlin.math.abs
 
-internal class FaceTracks {
+internal class FaceTracks(
+    private val maxGapNs: Long = 300_000_000L,
+    private val minIoU: Float = 0.30f
+) {
     data class Face(val left: Float, val top: Float, val right: Float, val bottom: Float) {
         val width get() = right - left
         val height get() = bottom - top
@@ -12,10 +15,10 @@ internal class FaceTracks {
             abs(left + right - other.left - other.right) < maxOf(width, other.width) * 1.35f &&
                 abs(top + bottom - other.top - other.bottom) < maxOf(height, other.height) * 1.15f
 
-        fun overlaps(other: Face): Boolean {
+        fun overlaps(other: Face, minIoU: Float = 0.30f): Boolean {
             val intersection = (minOf(right, other.right) - maxOf(left, other.left)).coerceAtLeast(0f) *
                 (minOf(bottom, other.bottom) - maxOf(top, other.top)).coerceAtLeast(0f)
-            return intersection >= 0.30f * (width * height + other.width * other.height - intersection)
+            return intersection >= minIoU * (width * height + other.width * other.height - intersection)
         }
     }
 
@@ -31,7 +34,7 @@ internal class FaceTracks {
     }
 
     fun update(faces: FloatArray, now: Long): List<Slot> {
-        if (now <= time || now - time > 300_000_000L) clear()
+        if (now <= time || now - time > maxGapNs) clear()
         time = now
         if (faces.size / FACE_FIELDS > 32) {
             previous = emptyList()
@@ -50,7 +53,7 @@ internal class FaceTracks {
             val source = candidates.singleOrNull()?.let(previous::get)
             val identity = when {
                 contested -> null
-                source != null && box.overlaps(source.face) && source.track != null -> source.track
+                source != null && box.overlaps(source.face, minIoU) && source.track != null -> source.track
                 else -> ++sequence
             }
             Slot(box, identity)

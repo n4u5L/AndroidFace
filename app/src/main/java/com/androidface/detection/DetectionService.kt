@@ -18,6 +18,7 @@ import com.androidface.ipc.FrameHeader
 import com.androidface.ipc.FrameRegion
 import com.androidface.ipc.IDetectionCallback
 import com.androidface.ipc.IDetectionService
+import com.androidface.ipc.LivenessPacket
 import com.androidface.ipc.RecognitionPacket
 import com.androidface.ipc.SharedFrame
 import com.androidface.recognition.RecognitionRequest
@@ -38,6 +39,7 @@ class DetectionService : Service() {
     private var pipeBuffer = ByteArray(0)
     @Volatile private var engine: DetectorEngine? = null
     private var edge: EdgeWorker? = null
+    private var liveness: LivenessWorker? = null
     private var pendingEdge: Pair<Connection, EdgeWorker.Work>? = null
     private var edgeScheduled = false
 
@@ -125,6 +127,7 @@ class DetectionService : Service() {
         var sharedAccepted = false
         var recognition: EdgeWorker.Work? = null
         var inlineResult: RecognitionPacket? = null
+        var livenessWork: LivenessWorker.Work? = null
         try {
             require(frame.cropLeft in 0 until frame.cropRight && frame.cropRight <= frame.width)
             require(frame.cropTop in 0 until frame.cropBottom && frame.cropBottom <= frame.height)
@@ -138,6 +141,12 @@ class DetectionService : Service() {
             val detector = engine ?: DetectorEngine(applicationContext, recognizer.previousEdgeFault).also { engine = it }
             faces = detector.detect(frame, pixels, result)
             result.status = DetectionStatus.OK
+            if (faces.isNotEmpty()) {
+                val classifier = liveness ?: LivenessWorker(applicationContext, processLivenessWorker).also { liveness = it }
+                livenessWork = traced("AndroidFace MiniFASNetV2 crop") {
+                    classifier.prepare(frame, pixels, faces, detector.sameFrameRgb(frame))
+                }
+            }
             if (frame.recognitionMode != RecognitionRequest.OFF) {
                 recognition = traced("AndroidFace EdgeFace align") {
                     val cache = if (recognizer.cachedRgb) detector.sameFrameRgb(frame) else null
@@ -166,10 +175,17 @@ class DetectionService : Service() {
             try {
                 if (connection === link) {
                     traced("AndroidFace send detection") { send(link, result, faces) }
+                    if (result.status == DetectionStatus.OK) {
+                        livenessWork?.let { work ->
+                            requireNotNull(liveness).submit(work, { connection === link }) { sendLiveness(link, it) }
+                        }
+                        livenessWork = null
+                    }
                     inlineResult?.let { sendRecognition(link, it) }
                     recognition?.let { scheduleRecognition(link, it) }
                 }
             } finally {
+                if (livenessWork != null) liveness?.discard()
                 done.set(true)
                 main.removeCallbacks(watchdog)
             }
@@ -205,6 +221,14 @@ class DetectionService : Service() {
             Log.w(TAG, "Client disconnected before receiving EdgeFace result", failure)
         } finally {
             result.embeddings?.fill(0f)
+        }
+    }
+
+    private fun sendLiveness(link: Connection, result: LivenessPacket) {
+        try {
+            if (connection === link) link.callback.onLiveness(result)
+        } catch (failure: RemoteException) {
+            Log.w(TAG, "Client disconnected before receiving MiniFASNetV2 result", failure)
         }
     }
 
@@ -280,6 +304,8 @@ class DetectionService : Service() {
         worker.post {
             clearRegion()
             clearPendingEdge()
+            liveness?.close()
+            liveness = null
             try {
                 edge?.close()
             } finally {
@@ -297,6 +323,10 @@ class DetectionService : Service() {
         // The next Service instance queues its first frame behind the previous instance's cleanup.
         val processWorker: Handler by lazy {
             val thread = HandlerThread("AndroidFace-inference").apply { start() }
+            Handler(thread.looper)
+        }
+        val processLivenessWorker: Handler by lazy {
+            val thread = HandlerThread("AndroidFace-liveness", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
             Handler(thread.looper)
         }
     }

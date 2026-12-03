@@ -1,6 +1,12 @@
 package com.androidface.ui
 
-import androidx.camera.view.PreviewView
+import android.hardware.display.DisplayManager
+import android.view.Surface as CameraSurface
+import androidx.camera.viewfinder.compose.MutableCoordinateTransformer
+import androidx.camera.viewfinder.compose.Viewfinder
+import androidx.camera.viewfinder.core.ImplementationMode
+import androidx.camera.viewfinder.core.TransformationInfo
+import androidx.camera.viewfinder.core.ViewfinderSurfaceRequest
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -10,13 +16,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,28 +45,35 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.androidface.DetectionScreenModel
 import com.androidface.ScreenResult
 import com.androidface.detection.Backend
+import com.androidface.detection.CaptureAspect
 import com.androidface.detection.DetectionConfig
 import com.androidface.detection.InputShape
 import com.androidface.detection.milliseconds
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withContext
 
 private val background = Color(0xff101417)
 private val panel = Color(0xff191f23)
@@ -78,6 +96,11 @@ internal fun DetectionScreen(
     openCameraSettings: () -> Unit
 ) {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
+    val previewPanel = remember(model, requestCamera, openCameraSettings) {
+        movableContentOf { permitted: Boolean, settings: Boolean, modifier: Modifier ->
+            PreviewPanel(model, permitted, settings, requestCamera, openCameraSettings, modifier)
+        }
+    }
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = mint, onPrimary = Color(0xff08261b), surface = panel,
@@ -85,7 +108,11 @@ internal fun DetectionScreen(
         )
     ) {
         Surface(color = background, modifier = Modifier.fillMaxSize()) {
-            BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+            BoxWithConstraints(
+                Modifier.fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                    .padding(horizontal = 16.dp)
+            ) {
                 val wide = maxWidth >= 660.dp && maxHeight < 680.dp
                 Column(Modifier.fillMaxSize().padding(top = 6.dp, bottom = 12.dp)) {
                     Row(
@@ -103,17 +130,13 @@ internal fun DetectionScreen(
                     Spacer(Modifier.height(12.dp))
                     if (wide) {
                         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            PreviewPanel(model, granted, useSystemSettings, requestCamera, openCameraSettings,
-                                Modifier.weight(1f).fillMaxHeight())
+                            previewPanel(granted, useSystemSettings, Modifier.weight(1f).fillMaxHeight())
                             Column(Modifier.weight(0.55f).fillMaxHeight().verticalScroll(rememberScrollState())) {
                                 StatusPanel(model)
                             }
                         }
                     } else {
-                        PreviewPanel(
-                            model, granted, useSystemSettings, requestCamera, openCameraSettings,
-                            Modifier.weight(0.82f).fillMaxWidth()
-                        )
+                        previewPanel(granted, useSystemSettings, Modifier.weight(0.82f).fillMaxWidth())
                         Spacer(Modifier.height(12.dp))
                         Column(Modifier.weight(0.18f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             StatusPanel(model)
@@ -125,7 +148,7 @@ internal fun DetectionScreen(
         if (sheet != null) {
             ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = panel) {
                 when (sheet) {
-                    Sheet.SETTINGS -> SettingsPanel(model.config, onApply = {
+                    Sheet.SETTINGS -> SettingsPanel(model.config, model.previewSpec?.aspects.orEmpty(), onApply = {
                         model.update(it)
                         sheet = null
                     })
@@ -147,35 +170,17 @@ private fun PreviewPanel(
     openCameraSettings: () -> Unit,
     modifier: Modifier
 ) {
-    var preview by remember { mutableStateOf<PreviewView?>(null) }
+    var badgeHeight by remember { mutableStateOf(0) }
     val result = model.result
     Box(
         modifier.clip(frameShape).background(Color(0xff090d0f)).border(1.dp, border, frameShape)
     ) {
         if (granted) {
-            AndroidView(
-                factory = { context ->
-                    PreviewView(context).apply {
-                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                        preview = this
-                        model.attach(this)
-                    }
-                },
-                modifier = Modifier.matchParentSize(),
-                onRelease = {
-                    if (preview === it) {
-                        preview = null
-                        model.attach(null)
-                    }
-                },
-                onReset = null
-            )
-            FaceOverlay(preview, model.overlay, model, Modifier.matchParentSize())
+            CameraPreview(model, badgeHeight, Modifier.matchParentSize())
             EnrollmentControls(model.recognition, Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(10.dp))
             if (model.previewReady) {
                 Row(
-                    Modifier.align(Alignment.TopStart).padding(12.dp)
+                    Modifier.align(Alignment.TopStart).onSizeChanged { badgeHeight = it.height }.padding(12.dp)
                         .background(Color(0xdb101417), RoundedCornerShape(9.dp))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -219,6 +224,66 @@ private fun PreviewPanel(
 }
 
 @Composable
+private fun CameraPreview(model: DetectionScreenModel, badgeHeight: Int, modifier: Modifier) {
+    val spec = model.previewSpec ?: return
+    val view = LocalView.current
+    DisposableEffect(view, model) {
+        val displays = view.context.getSystemService(DisplayManager::class.java)
+        fun updateRotation() {
+            val rotation = when (view.display?.rotation) {
+                CameraSurface.ROTATION_90 -> 90
+                CameraSurface.ROTATION_180 -> 180
+                CameraSurface.ROTATION_270 -> 270
+                else -> 0
+            }
+            model.setDisplayRotation(rotation)
+        }
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) { updateRotation() }
+        }
+        displays.registerDisplayListener(listener, null)
+        updateRotation()
+        onDispose { displays.unregisterDisplayListener(listener) }
+    }
+
+    val request = remember(spec.size) {
+        ViewfinderSurfaceRequest(spec.size.width, spec.size.height, ImplementationMode.EMBEDDED)
+    }
+    val coordinates = remember { MutableCoordinateTransformer() }
+    val geometry = model.previewGeometry
+    val crop = geometry?.visibleCrop
+    val rotation = model.previewRotation
+    val sourceRatio = (crop?.width() ?: spec.size.width.toFloat()) / (crop?.height() ?: spec.size.height.toFloat())
+    val viewRatio = if (rotation % 180 == 0) sourceRatio else 1f / sourceRatio
+    val transform = TransformationInfo(
+        sourceRotation = rotation,
+        isSourceMirroredHorizontally = true,
+        cropRectLeft = crop?.left ?: 0f,
+        cropRectTop = crop?.top ?: 0f,
+        cropRectRight = crop?.right ?: spec.size.width.toFloat(),
+        cropRectBottom = crop?.bottom ?: spec.size.height.toFloat()
+    )
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Box(Modifier.aspectRatio(viewRatio)) {
+            Viewfinder(request, Modifier.matchParentSize(), transform, coordinates) {
+                onSurfaceSession {
+                    val target = surface
+                    model.attach(target)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) { model.detach(target) }
+                    }
+                }
+            }
+            FaceOverlay(coordinates, geometry, model.overlay, model, badgeHeight, Modifier.matchParentSize())
+        }
+    }
+}
+
+@Composable
 private fun StatusPanel(model: DetectionScreenModel) {
     val result = model.result
     val packet = result?.packet
@@ -248,6 +313,7 @@ private fun StatusPanel(model: DetectionScreenModel) {
             source ?: "— 采集 · ${model.config.shape.label} 输入",
             color = secondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
         )
+        if (model.cameraNotice.isNotEmpty()) Text(model.cameraNotice, color = amber, fontSize = 12.sp)
     }
 }
 
@@ -261,7 +327,7 @@ private fun Metric(title: String, value: String, modifier: Modifier) {
 }
 
 @Composable
-private fun SettingsPanel(current: DetectionConfig, onApply: (DetectionConfig) -> Unit) {
+private fun SettingsPanel(current: DetectionConfig, aspects: List<CaptureAspect>, onApply: (DetectionConfig) -> Unit) {
     var draft by remember(current) { mutableStateOf(current) }
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 12.dp),
@@ -271,8 +337,11 @@ private fun SettingsPanel(current: DetectionConfig, onApply: (DetectionConfig) -
         Choices("模型输入（高 × 宽）", InputShape.supported, draft.shape, { it.label }) {
             draft = draft.copy(shape = it)
         }
-        Choices("前摄分析分辨率偏好", listOf(640, 960, 1280), draft.captureWidth, { "${it}×${it * 3 / 4}" }) {
-            draft = draft.copy(captureWidth = it)
+        Choices("前摄分析输出比例", aspects, draft.capture.aspect, CaptureAspect::label) {
+            draft = draft.copy(capture = draft.capture.copy(aspect = it))
+        }
+        Choices("前摄分析宽度偏好（像素）", listOf(640, 960, 1280), draft.capture.width, Int::toString) {
+            draft = draft.copy(capture = draft.capture.copy(width = it))
         }
         Choices("推理后端", Backend.entries, draft.backend, Backend::label) { draft = draft.copy(backend = it) }
         Choices("推理线程", (0..4).toList(), draft.threads, { if (it == 0) "自动" else it.toString() }) {
@@ -285,7 +354,11 @@ private fun SettingsPanel(current: DetectionConfig, onApply: (DetectionConfig) -
             draft = draft.copy(nms = it)
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = { draft = DetectionConfig(calibrationEpoch = draft.calibrationEpoch) }) {
+            TextButton(onClick = {
+                val defaults = DetectionConfig(calibrationEpoch = draft.calibrationEpoch)
+                val aspect = defaults.capture.aspect.takeIf { it in aspects } ?: aspects.firstOrNull() ?: draft.capture.aspect
+                draft = defaults.copy(capture = defaults.capture.copy(aspect = aspect))
+            }) {
                 Text("恢复默认")
             }
             TextButton(onClick = { onApply(draft.copy(calibrationEpoch = draft.calibrationEpoch + 1)) }) {

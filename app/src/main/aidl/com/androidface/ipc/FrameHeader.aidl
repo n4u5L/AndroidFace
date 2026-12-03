@@ -26,5 +26,4 @@ parcelable FrameHeader {
     int recognitionMode;
     long recognitionEpoch;
     String cameraId;
-    float[] sensorToBuffer;
 }

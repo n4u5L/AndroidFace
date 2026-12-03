@@ -18,9 +18,17 @@ enum class Backend(val label: String) {
     AUTO("自动"), CPU("CPU"), XNNPACK("XNNPACK")
 }
 
+enum class CaptureAspect(val width: Int, val height: Int) {
+    FOUR_THREE(4, 3), SIXTEEN_NINE(16, 9);
+
+    val label get() = "$width:$height"
+}
+
+data class CaptureOutput(val aspect: CaptureAspect = CaptureAspect.FOUR_THREE, val width: Int = 960)
+
 data class DetectionConfig(
     val shape: InputShape = InputShape.supported.first(),
-    val captureWidth: Int = 960,
+    val capture: CaptureOutput = CaptureOutput(),
     val threads: Int = 0,
     val backend: Backend = Backend.AUTO,
     val score: Float = 0.50f,
@@ -35,7 +43,11 @@ class Settings(context: Context) {
         val shape = InputShape(prefs.getInt("height", 640), prefs.getInt("width", 640))
         return DetectionConfig(
             shape = shape.takeIf { it in InputShape.supported } ?: InputShape.supported.first(),
-            captureWidth = prefs.getInt("capture", 960).takeIf { it in listOf(640, 960, 1280) } ?: 960,
+            capture = CaptureOutput(
+                aspect = CaptureAspect.entries.firstOrNull { it.name == prefs.getString("capture_aspect", null) }
+                    ?: CaptureAspect.FOUR_THREE,
+                width = prefs.getInt("capture", 960).takeIf { it in listOf(640, 960, 1280) } ?: 960
+            ),
             threads = prefs.getInt("threads", 0).coerceIn(0, 4),
             backend = Backend.entries.getOrElse(prefs.getInt("backend", 0)) { Backend.AUTO },
             score = prefs.getFloat("score", 0.50f).coerceIn(0.05f, 0.95f),
@@ -47,7 +59,8 @@ class Settings(context: Context) {
     fun write(config: DetectionConfig) {
         prefs.edit()
             .putInt("height", config.shape.height).putInt("width", config.shape.width)
-            .putInt("capture", config.captureWidth).putInt("threads", config.threads)
+            .putInt("capture", config.capture.width).putString("capture_aspect", config.capture.aspect.name)
+            .putInt("threads", config.threads)
             .putInt("backend", config.backend.ordinal).putFloat("score", config.score)
             .putFloat("nms", config.nms).putInt("epoch", config.calibrationEpoch).apply()
     }

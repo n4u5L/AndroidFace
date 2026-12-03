@@ -35,12 +35,14 @@ internal class DetectorEngine(context: Context, previousEdgeFault: Boolean) : Au
     private val rejected = mutableSetOf<Pair<InputShape, RuntimeChoice>>()
     @Volatile private var nativeCallInProgress = false
     private var transform: ScrfdInput? = null
+    private var rgbFrame: FrameHeader? = null
     private var current: ScrfdModel? = null
     private var currentEpoch = Int.MIN_VALUE
     private var plan: Calibration? = null
     private var planFingerprint: CalibrationKey? = null
 
     fun detect(frame: FrameHeader, source: ByteBuffer, result: DetectionPacket): FloatArray {
+        rgbFrame = null
         val shape = InputShape(frame.inputHeight, frame.inputWidth)
         require(shape in InputShape.supported)
         val start = elapsedRealtimeNanos()
@@ -79,11 +81,12 @@ internal class DetectorEngine(context: Context, previousEdgeFault: Boolean) : Au
         } else {
             ""
         }
+        rgbFrame = frame
         return faces
     }
 
     fun sameFrameRgb(frame: FrameHeader): IntArray {
-        check(transform?.matches(frame) == true)
+        check(rgbFrame === frame)
         return workspace.rgb((frame.cropRight - frame.cropLeft) * (frame.cropBottom - frame.cropTop))
     }
 

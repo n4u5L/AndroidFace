@@ -103,6 +103,7 @@ internal class RecognitionController(context: Context) {
     fun onCamera(active: Boolean) {
         val changed = cameraActive != active
         cameraActive = active
+        if (!active) timings = null
         if (!active && draft != null) {
             discardDraft()
             notice = "相机停流，未提交的采集已取消"

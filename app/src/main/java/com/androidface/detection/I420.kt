@@ -1,6 +1,6 @@
 package com.androidface.detection
 
-import androidx.camera.core.ImageProxy
+import android.media.Image
 import java.nio.ByteBuffer
 
 internal fun i420Size(width: Int, height: Int): Int {
@@ -8,7 +8,7 @@ internal fun i420Size(width: Int, height: Int): Int {
     return width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2)
 }
 
-internal fun copyI420(image: ImageProxy, target: ByteBuffer, scratch: ByteArray) {
+internal fun copyI420(image: Image, target: ByteBuffer, scratch: ByteArray) {
     val destination = target.duplicate().apply { clear() }
     require(image.planes.size == 3 && destination.remaining() >= i420Size(image.width, image.height))
     image.planes.forEachIndexed { index, plane ->
@@ -19,7 +19,7 @@ internal fun copyI420(image: ImageProxy, target: ByteBuffer, scratch: ByteArray)
 }
 
 private fun copyPlane(
-    plane: ImageProxy.PlaneProxy,
+    plane: Image.Plane,
     width: Int,
     height: Int,
     destination: ByteBuffer,
