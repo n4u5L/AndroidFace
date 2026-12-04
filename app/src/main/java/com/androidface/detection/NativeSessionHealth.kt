@@ -33,11 +33,16 @@ internal class NativeSessionHealth(private val context: Context, runtime: String
                 null
             }
             val watchdog = prefs.getBoolean(watchdogKey, false)
-            val reject = watchdog || (!previousEdgeFault && exit?.nativeFault != false)
+            val livenessRestart = LivenessRecovery(context).stopped(pid, started)
+            val reject = watchdog || (!livenessRestart && !previousEdgeFault && exit?.nativeFault != false)
             val edit = prefs.edit().clearActive()
             if (reject) edit.putInt(rejectedPrefix + unfinished, epoch)
             edit.commit()
-            val cause = if (watchdog) "native-call watchdog" else exit?.description ?: "exit record unavailable"
+            val cause = when {
+                watchdog -> "native-call watchdog"
+                livenessRestart -> "MiniFASNetV2 watchdog"
+                else -> exit?.description ?: "exit record unavailable"
+            }
             Log.i(TAG, "Previous $unfinished session: $cause, profile suspended=$reject")
         }
     }

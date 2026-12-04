@@ -2,7 +2,6 @@ package com.androidface.detection
 
 import com.androidface.ipc.FrameHeader
 import com.androidface.ipc.LivenessPacket
-import com.androidface.recognition.FaceTracks
 import kotlin.math.expm1
 
 internal data class LivenessJudgment(val risk: Float, val sourceNs: Long) {
@@ -15,21 +14,19 @@ internal data class LivenessJudgment(val risk: Float, val sourceNs: Long) {
 }
 
 internal class LivenessState {
-    private data class Observation(val frame: FrameHeader, val tracks: List<FaceTracks.Slot>)
+    private data class Observation(val frame: FrameHeader, val tracks: LongArray)
 
-    private val tracker = FaceTracks(maxGapNs = 450_000_000L, minIoU = 0.55f)
     private val observations = ArrayDeque<Observation>()
     private val history = mutableMapOf<Long, LivenessJudgment>()
     private var lastSampleFrame = 0L
 
     fun clear() {
-        tracker.clear()
         observations.clear()
         history.clear()
         lastSampleFrame = 0L
     }
 
-    fun observe(frame: FrameHeader, faces: FloatArray) {
+    fun observe(frame: FrameHeader, tracks: LongArray) {
         val previous = observations.lastOrNull()?.frame
         if (previous != null && (previous.generation != frame.generation ||
                 previous.cameraSessionId != frame.cameraSessionId || previous.rotation != frame.rotation ||
@@ -37,9 +34,7 @@ internal class LivenessState {
                 previous.cropLeft != frame.cropLeft || previous.cropTop != frame.cropTop ||
                 previous.cropRight != frame.cropRight || previous.cropBottom != frame.cropBottom)
         ) clear()
-        val tracks = tracker.update(faces, frame.analyzerEntryNs)
-        val active = tracks.mapNotNull { it.track }.toSet()
-        history.keys.retainAll(active)
+        history.keys.retainAll(tracks.toSet())
         while (observations.isNotEmpty() && (observations.size >= MAX_OBSERVATIONS ||
                 frame.analyzerEntryNs - observations.first().frame.analyzerEntryNs >= LIVENESS_MAX_AGE_NS)
         ) {
@@ -64,10 +59,10 @@ internal class LivenessState {
         val indices = result.faceIndices ?: return false
         val risks = result.risks ?: return false
         if (indices.size != risks.size) return false
-        val active = observations.last().tracks.mapNotNull { it.track }.toSet()
+        val active = observations.last().tracks.toSet()
         for (index in indices.indices) {
-            val track = source.tracks.getOrNull(indices[index])?.track ?: continue
-            if (track !in active) continue
+            val track = source.tracks.getOrNull(indices[index]) ?: continue
+            if (track == 0L || track !in active) continue
             val risk = risks[index]
             if (risk !in 0f..1f) {
                 history.remove(track)
@@ -86,8 +81,8 @@ internal class LivenessState {
 
     fun judgments(frame: FrameHeader, now: Long): List<LivenessJudgment?> {
         val current = observations.lastOrNull()?.takeIf { it.frame === frame } ?: return emptyList()
-        return current.tracks.map { slot ->
-            history[slot.track]?.takeIf { now - it.sourceNs in 0 until LIVENESS_MAX_AGE_NS }
+        return current.tracks.map { track ->
+            history[track]?.takeIf { now - it.sourceNs in 0 until LIVENESS_MAX_AGE_NS }
         }
     }
 

@@ -25,7 +25,7 @@ internal class RecognitionController(context: Context) {
     )
     private data class Sampled(
         val generation: Long, val session: Long, val frame: Long, val epoch: Long, val version: Long,
-        val capture: Long, val tracks: List<Long?>, val faceCount: Int
+        val capture: Long, val tracks: LongArray, val faceCount: Int
     )
     private data class Observation(
         val status: String, val candidate: Identity?, val count: Int, val first: Long, val last: Long, val score: Float?
@@ -34,13 +34,12 @@ internal class RecognitionController(context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val profile = RecognitionProfile.installed(context)
     private val store = RosterStore(context)
-    private val tracker = FaceTracks()
     private val history = ArrayDeque<Sampled>()
     private val confirmationNanos = ArrayDeque<Long>()
     private val firstSeen = mutableMapOf<Long, Long>()
     private val measuredTracks = mutableSetOf<Long>()
     private val observations = mutableMapOf<Long, Observation>()
-    private var slots = emptyList<FaceTracks.Slot>()
+    private var tracks = LongArray(0)
     private var roster: Roster? = null
     private var compatible = emptyList<Identity>()
     private var comparison = emptyList<Identity>()
@@ -214,18 +213,22 @@ internal class RecognitionController(context: Context) {
         val count = packet.faces.size / FACE_FIELDS
         frameId = frame.frameId
         lastFrameAt = frame.analyzerEntryNs
-        slots = tracker.update(packet.faces, lastFrameAt)
-        val live = slots.mapNotNull { it.track }.toSet()
+        tracks = packet.faceTracks ?: LongArray(0)
+        val live = tracks.filter { it != 0L }.toSet()
         observations.keys.retainAll(live)
         firstSeen.keys.retainAll(live)
         measuredTracks.retainAll(live)
         live.forEach { if (it !in measuredTracks) firstSeen.putIfAbsent(it, lastFrameAt) }
-        if (request.mode == RecognitionRequest.ENROLL && (count != 1 || live.size != 1)) {
-            resetSamples(if (count == 0) "未检测到人脸" else "请只保留一张清晰的人脸")
+        if (request.mode == RecognitionRequest.ENROLL) {
+            if (count != 1 || live.size != 1) {
+                resetSamples(if (count == 0) "未检测到人脸" else "请只保留一张清晰的人脸")
+            } else if (draft?.track?.let { it !in live } == true) {
+                resetSamples("人脸连续性已中断，正在重新采集")
+            }
         }
         if (packet.recognitionSampled) {
             history.addLast(Sampled(frame.generation, frame.cameraSessionId, frame.frameId, frame.recognitionEpoch,
-                roster?.revision ?: -1, lastFrameAt, slots.map { it.track }, count))
+                roster?.revision ?: -1, lastFrameAt, tracks, count))
             while (history.size > 12) history.removeFirst()
         }
         render(now)
@@ -256,7 +259,7 @@ internal class RecognitionController(context: Context) {
         if (evaluated.size > policy.faceLimit || indices.size > evaluated.size || raw.size != indices.size * EDGE_DIMENSIONS ||
             evaluated.distinct().size != evaluated.size || evaluated.any { it !in 0 until sample.faceCount } ||
             indices.distinct().size != indices.size || indices.any { it !in evaluated }) return
-        val live = slots.mapNotNull { it.track }.toSet()
+        val live = tracks.filter { it != 0L }.toSet()
         val embeddings = indices.asIterable().mapIndexedNotNull { index, face ->
             val track = sample.tracks.getOrNull(face)?.takeIf { it in live } ?: return@mapIndexedNotNull null
             val start = index * EDGE_DIMENSIONS
@@ -292,8 +295,8 @@ internal class RecognitionController(context: Context) {
     private fun collect(sample: Sampled, embeddings: Map<Long, FloatArray>) {
         val batch = draft ?: return
         val params = profile ?: return
-        val track = sample.tracks.singleOrNull()
-        if (sample.faceCount != 1 || track == null || slots.singleOrNull()?.track != track) return
+        val track = sample.tracks.singleOrNull() ?: return
+        if (sample.faceCount != 1 || track == 0L || tracks.singleOrNull() != track) return
         val embedding = embeddings[track]
         if (embedding == null) {
             resetSamples("质量不足，请调整光线并正对相机")
@@ -320,11 +323,10 @@ internal class RecognitionController(context: Context) {
             invalidate()
         }
         if (lastFrameAt != 0L && now - lastFrameAt > 600_000_000L) {
-            tracker.clear()
             observations.clear()
             firstSeen.clear()
             measuredTracks.clear()
-            slots = emptyList()
+            tracks = LongArray(0)
             history.clear()
             lastFrameAt = 0L
             resetSamples("等待新相机帧，已清除未完成样本")
@@ -341,13 +343,13 @@ internal class RecognitionController(context: Context) {
         } else {
             observations.entries.removeAll { now - it.value.last >= policy.labelAgeNs }
             val duplicateIds = observations.values.mapNotNull { it.candidate?.id }.groupingBy { it }.eachCount()
-            labels = slots.map { slot ->
+            labels = tracks.map { track ->
                 val health = solutionHealth
-                val observation = observations[slot.track]
+                val observation = observations[track]
                 val candidate = observation?.candidate
                 when {
                     health != null -> health
-                    slot.track == null -> "重新确认"
+                    track == 0L -> "重新确认"
                     observation == null -> "分析中"
                     candidate == null -> observation.status
                     duplicateIds[candidate.id] != 1 -> "重新确认"
@@ -409,12 +411,11 @@ internal class RecognitionController(context: Context) {
     private fun entry(identity: Identity) = Entry(identity.id, identity.name, identity.templates.size, compatible(identity))
 
     private fun invalidate() {
-        tracker.clear()
         history.clear()
         observations.clear()
         firstSeen.clear()
         measuredTracks.clear()
-        slots = emptyList()
+        tracks = LongArray(0)
         labels = emptyList()
         frameId = -1
         lastFrameAt = 0

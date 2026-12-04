@@ -33,10 +33,11 @@ internal object SharedFrame {
         }
     }
 
-    fun receive(bundle: Bundle): FrameRegion {
+    fun receive(bundle: Bundle, expectedSize: Int): FrameRegion {
         bundle.classLoader = SharedMemory::class.java.classLoader
         @Suppress("DEPRECATION")
         val memory = requireNotNull(bundle.getParcelable<SharedMemory>(KEY))
+        require(memory.size == expectedSize) { "Shared I420 buffer has incorrect capacity" }
         return Region(memory, memory.mapReadOnly())
     }
 

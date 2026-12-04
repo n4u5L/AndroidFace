@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.RemoteException
 import android.os.SystemClock.elapsedRealtimeNanos
+import android.system.ErrnoException
 import android.util.Log
 import com.androidface.ipc.DetectionPacket
 import com.androidface.ipc.FrameHeader
@@ -21,6 +22,7 @@ import com.androidface.ipc.IDetectionService
 import com.androidface.ipc.LivenessPacket
 import com.androidface.ipc.RecognitionPacket
 import com.androidface.ipc.SharedFrame
+import com.androidface.recognition.FaceTracks
 import com.androidface.recognition.RecognitionRequest
 import java.io.DataInputStream
 import java.nio.ByteBuffer
@@ -28,10 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class DetectionService : Service() {
     private data class Connection(val generation: Long, val callback: IDetectionCallback)
+    private class SharedMappingFailure(cause: ErrnoException) : Exception(cause)
 
     private val worker = processWorker
     private val main = Handler(Looper.getMainLooper())
     private val busy = AtomicBoolean()
+    private val tracks = FaceTracks()
     @Volatile private var connection: Connection? = null
     @Volatile private var closing = false
     private var region: FrameRegion? = null
@@ -55,6 +59,7 @@ class DetectionService : Service() {
                 if (connection?.generation == generation) connection = null
                 worker.post {
                     if (regionGeneration == generation) clearRegion()
+                    if (connection == null) tracks.clear()
                     if (pendingEdge?.first?.generation == generation) clearPendingEdge()
                 }
             }
@@ -140,11 +145,17 @@ class DetectionService : Service() {
             val recognizer = edge ?: EdgeWorker(applicationContext, main).also { edge = it }
             val detector = engine ?: DetectorEngine(applicationContext, recognizer.previousEdgeFault).also { engine = it }
             faces = detector.detect(frame, pixels, result)
+            result.faceTracks = tracks.update(frame, faces, pixels)
             result.status = DetectionStatus.OK
             if (faces.isNotEmpty()) {
-                val classifier = liveness ?: LivenessWorker(applicationContext, processLivenessWorker).also { liveness = it }
+                val classifier = liveness ?: LivenessWorker(applicationContext, processLivenessWorker, main).also { liveness = it }
                 livenessWork = traced("AndroidFace MiniFASNetV2 crop") {
                     classifier.prepare(frame, pixels, faces, detector.sameFrameRgb(frame))
+                }
+                if (classifier.waitingToRetry) {
+                    val detail = result.detail.orEmpty()
+                    val status = "活体检测暂不可用，正在等待重试"
+                    result.detail = if (detail.isEmpty()) status else "$detail · $status"
                 }
             }
             if (frame.recognitionMode != RecognitionRequest.OFF) {
@@ -160,6 +171,10 @@ class DetectionService : Service() {
                 inlineResult = traced("AndroidFace EdgeFace serial") { recognizer.run(recognition) }
                 recognition = null
             }
+        } catch (failure: SharedMappingFailure) {
+            Log.w(TAG, "Shared I420 mapping failed", failure)
+            result.status = DetectionStatus.SHARED_MEMORY_UNAVAILABLE
+            result.detail = "AI 进程无法映射共享内存，后续帧将使用管道"
         } catch (failure: Exception) {
             Log.e(TAG, "Frame ${frame.cameraSessionId}/${frame.frameId} failed", failure)
             result.status = failureStatus
@@ -169,6 +184,7 @@ class DetectionService : Service() {
             result.status = DetectionStatus.INFERENCE
             result.detail = "无法加载 ONNX Runtime"
         } finally {
+            if (result.status != DetectionStatus.OK) tracks.clear()
             if (!sharedAccepted) discard(newSharedBuffer, pipe)
             if (result.resultNs == 0L) result.resultNs = elapsedRealtimeNanos()
             busy.set(false)
@@ -249,10 +265,10 @@ class DetectionService : Service() {
         }
         if (Build.VERSION.SDK_INT >= 27 && newSharedBuffer != null) {
             clearRegion()
-            val mapped = SharedFrame.receive(newSharedBuffer)
-            if (mapped.bytes.capacity() != expected) {
-                mapped.close()
-                error("Shared I420 buffer has incorrect capacity")
+            val mapped = try {
+                SharedFrame.receive(newSharedBuffer, expected)
+            } catch (failure: ErrnoException) {
+                throw SharedMappingFailure(failure)
             }
             region = mapped
             regionGeneration = generation
@@ -303,6 +319,7 @@ class DetectionService : Service() {
         connection = null
         worker.post {
             clearRegion()
+            tracks.clear()
             clearPendingEdge()
             liveness?.close()
             liveness = null

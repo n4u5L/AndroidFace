@@ -32,6 +32,7 @@ import com.androidface.detection.CaptureAspect
 import com.androidface.detection.CaptureOutput
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
+import java.util.TreeMap
 import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 
@@ -67,9 +68,9 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
             .sortedWith(compareBy<Size> { it.width > 1920 || it.height > 1080 }
                 .thenBy { abs(it.width - output.width) }.thenBy { it.width })
 
-        fun geometry(session: Long, size: Size): PreviewGeometry {
-            val preview = centerCrop(activeArray, spec.size)
-            val analysis = centerCrop(activeArray, size)
+        fun geometry(session: Long, size: Size, crop: Rect): PreviewGeometry {
+            val preview = centerCrop(crop, spec.size)
+            val analysis = centerCrop(crop, size)
             val scaleX = spec.size.width / preview.width()
             val scaleY = spec.size.height / preview.height()
             val mapped = RectF(
@@ -83,9 +84,11 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
 
     private class Stream(
         val device: CameraDevice, val surface: Surface, var output: CaptureOutput, val size: Size,
-        val reader: ImageReader, val geometry: PreviewGeometry
+        val reader: ImageReader, var geometry: PreviewGeometry, var crop: Rect
     ) {
         var session: CameraCaptureSession? = null
+        val captureCrops = TreeMap<Long, Rect>()
+        var waitingImage: Image? = null
         var frameAt = 0L
         var configuredAt = 0L
         var analyzing = false
@@ -331,14 +334,16 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
     @Suppress("DEPRECATION")
     private fun configure(camera: CameraDevice, target: Surface, info: Profile, size: Size) {
         val reader = try {
-            ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
+            // Leave two slots for acquireLatestImage while one image is being analyzed and one awaits metadata.
+            ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
         } catch (failure: RuntimeException) {
             Log.w(TAG, "Could not allocate YUV $size", failure)
             failedSizes.add(size)
             reconcile()
             return
         }
-        val stream = Stream(camera, target, requested, size, reader, info.geometry(elapsedRealtimeNanos(), size))
+        val stream = Stream(camera, target, requested, size, reader,
+            info.geometry(elapsedRealtimeNanos(), size, info.activeArray), info.activeArray)
         streams.add(stream)
         val previous = active
         setActive(stream)
@@ -371,6 +376,18 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
                             ) {
                                 if (active !== stream) return
                                 val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                                val crop = result.get(CaptureResult.SCALER_CROP_REGION)
+                                    ?.takeUnless(Rect::isEmpty) ?: info.activeArray
+                                val waiting = stream.waitingImage
+                                if (waiting?.timestamp == timestamp) {
+                                    stream.waitingImage = null
+                                    submitImage(stream, info, waiting, crop)
+                                } else {
+                                    stream.captureCrops[timestamp] = crop
+                                    if (stream.captureCrops.size > CAPTURE_METADATA_LIMIT) {
+                                        stream.captureCrops.pollFirstEntry()
+                                    }
+                                }
                                 listener.onCapture(stream.geometry.session, timestamp,
                                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L)
                             }
@@ -430,6 +447,25 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
         stream.frameAt = elapsedRealtimeNanos()
         recoveryAttempted = false
         report(true, "")
+        stream.waitingImage?.close()
+        stream.waitingImage = null
+        val crop = stream.captureCrops.remove(image.timestamp)
+        stream.captureCrops.headMap(image.timestamp, false).clear()
+        if (crop == null) {
+            stream.waitingImage = image
+        } else {
+            submitImage(stream, info, image, crop)
+        }
+    }
+
+    private fun submitImage(stream: Stream, info: Profile, image: Image, crop: Rect) {
+        if (crop != stream.crop) {
+            stream.crop = crop
+            stream.geometry = info.geometry(elapsedRealtimeNanos(), stream.size, crop)
+            publishSession(stream.geometry)
+            // The model clears old results when the geometry changes. The preview is still streaming.
+            main.post { listener.onCameraStatus(true, "") }
+        }
         if (analysisInFlight) {
             image.close()
             return
@@ -460,9 +496,15 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
 
     private fun setActive(stream: Stream?) {
         if (active === stream) return
+        active?.waitingImage?.close()
+        active?.waitingImage = null
         active = stream
-        activeSession = stream?.geometry?.session ?: 0L
-        main.post { listener.onCameraSession(stream?.geometry) }
+        publishSession(stream?.geometry)
+    }
+
+    private fun publishSession(geometry: PreviewGeometry?) {
+        activeSession = geometry?.session ?: 0L
+        main.post { listener.onCameraSession(geometry) }
     }
 
     private fun retire(stream: Stream) {
@@ -525,6 +567,7 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
         const val CHECK_INTERVAL_MS = 500L
         const val FRAME_TIMEOUT_NS = 4_000_000_000L
         const val OPEN_RETRY_NS = 2_000_000_000L
+        const val CAPTURE_METADATA_LIMIT = 8
 
         fun Size.matches(aspect: CaptureAspect): Boolean = width * aspect.height == height * aspect.width
 

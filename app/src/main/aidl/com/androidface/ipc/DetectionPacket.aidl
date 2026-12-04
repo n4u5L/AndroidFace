@@ -19,5 +19,6 @@ parcelable DetectionPacket {
     long resultNs;
     int thermalStatus;
     boolean recognitionSampled;
+    long[] faceTracks;
     float[] faces;
 }

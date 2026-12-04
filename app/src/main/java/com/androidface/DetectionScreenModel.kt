@@ -262,8 +262,11 @@ internal class DetectionScreenModel(context: Context) :
             liveness.clear()
             setVisibleResult(overlay)
             recognition.onCamera(false)
-            if (packet.status == DetectionStatus.TRANSPORT) metrics.drop(DetectionClient.Drop.TRANSPORT)
-            else metrics.error()
+            when (packet.status) {
+                DetectionStatus.TRANSPORT, DetectionStatus.SHARED_MEMORY_UNAVAILABLE ->
+                    metrics.drop(DetectionClient.Drop.TRANSPORT)
+                else -> metrics.error()
+            }
             aiMessage = packet.detail.orEmpty()
             return
         }
@@ -285,7 +288,7 @@ internal class DetectionScreenModel(context: Context) :
         }
         val completed = ScreenResult(frame, packet, callbackNs)
         if (previewReady && age < DISPLAY_MAX_AGE_NS) {
-            liveness.observe(frame, packet.faces)
+            liveness.observe(frame, packet.faceTracks ?: LongArray(0))
         } else {
             liveness.clear()
         }

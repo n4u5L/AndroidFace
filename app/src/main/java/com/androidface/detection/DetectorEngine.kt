@@ -18,6 +18,7 @@ internal object DetectionStatus {
     const val OK = 0
     const val TRANSPORT = 1
     const val INFERENCE = 2
+    const val SHARED_MEMORY_UNAVAILABLE = 3
 }
 
 internal class DetectorEngine(context: Context, previousEdgeFault: Boolean) : AutoCloseable {

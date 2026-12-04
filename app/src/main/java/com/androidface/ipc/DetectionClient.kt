@@ -90,7 +90,15 @@ internal class DetectionClient(
                     return@onAnalysis
                 }
                 pending = null
-                if (result.status == DetectionStatus.TRANSPORT) sharedInstalled = false
+                when (result.status) {
+                    DetectionStatus.SHARED_MEMORY_UNAVAILABLE -> {
+                        if (!usePipe) {
+                            clearShared()
+                            usePipe = true
+                        }
+                    }
+                    DetectionStatus.TRANSPORT -> sharedInstalled = false
+                }
                 if (result.status == DetectionStatus.OK) {
                     thermalStatus = result.thermalStatus
                     result.faces = FloatArray(current.chunks.sumOf { it.size })

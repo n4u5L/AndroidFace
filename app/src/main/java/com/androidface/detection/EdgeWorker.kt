@@ -144,6 +144,7 @@ internal class EdgeWorker(private val context: Context, private val main: Handle
             val pid = state.readInt()
             if (pid <= 0 || started <= 0) return@runCatching false
             if (prefs.getBoolean(blockedKey, false)) return@runCatching true
+            if (LivenessRecovery(context).stopped(pid, started)) return@runCatching false
             if (Build.VERSION.SDK_INT < 30) return@runCatching true
             val manager = context.getSystemService(ActivityManager::class.java)
             val reason = manager?.getHistoricalProcessExitReasons(context.packageName, pid, 3)
