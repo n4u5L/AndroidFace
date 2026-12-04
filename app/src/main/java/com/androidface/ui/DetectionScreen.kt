@@ -259,7 +259,8 @@ private fun CameraPreview(model: DetectionScreenModel, badgeHeight: Int, modifie
     val viewRatio = if (rotation % 180 == 0) sourceRatio else 1f / sourceRatio
     val transform = TransformationInfo(
         sourceRotation = rotation,
-        isSourceMirroredHorizontally = true,
+        isSourceMirroredHorizontally = spec.transformation.isSourceMirroredHorizontally,
+        isSourceMirroredVertically = spec.transformation.isSourceMirroredVertically,
         cropRectLeft = crop?.left ?: 0f,
         cropRectTop = crop?.top ?: 0f,
         cropRectRight = crop?.right ?: spec.size.width.toFloat(),

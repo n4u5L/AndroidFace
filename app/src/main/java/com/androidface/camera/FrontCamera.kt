@@ -27,6 +27,8 @@ import android.os.SystemClock.elapsedRealtimeNanos
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import androidx.camera.viewfinder.core.TransformationInfo
+import androidx.camera.viewfinder.core.camera2.Camera2TransformationInfo
 import androidx.core.content.ContextCompat
 import com.androidface.detection.CaptureAspect
 import com.androidface.detection.CaptureOutput
@@ -36,7 +38,13 @@ import java.util.TreeMap
 import kotlin.math.abs
 import kotlinx.coroutines.CompletableDeferred
 
-internal data class PreviewSpec(val size: Size, val sensorRotation: Int, val aspects: List<CaptureAspect>)
+internal data class PreviewSpec(
+    val size: Size,
+    val transformation: TransformationInfo,
+    val aspects: List<CaptureAspect>
+) {
+    val sensorRotation get() = transformation.sourceRotation
+}
 
 internal data class PreviewGeometry(
     val session: Long,
@@ -275,7 +283,7 @@ internal class FrontCamera(context: Context, private val analyzer: Executor, pri
         val sizes = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty().filter {
             it.width in 1..8192 && it.height in 1..8192
         }
-        val spec = PreviewSpec(preview, chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+        val spec = PreviewSpec(preview, Camera2TransformationInfo.createFromCharacteristics(chars),
             CaptureAspect.entries.filter { aspect -> sizes.any { it.matches(aspect) } })
         Log.i(TAG, "Front camera $id: preview=$preview; YUV=${sizes.joinToString()}")
         Profile(id, spec, sensor, sizes, chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
